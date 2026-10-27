@@ -1,4 +1,4 @@
-name: Runner
+Name: Runner
 
 on:
   workflow_dispatch:
@@ -38,7 +38,7 @@ jobs:
           nohup ollama serve > /dev/null 2>&1 &
           sleep 3
           
-          ollama pull gemma:2b
+          ollama pull qwen2.5-coder:3b
 
       - name: finish
         run: |
