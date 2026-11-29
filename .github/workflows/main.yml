@@ -18,29 +18,29 @@ jobs:
           path: |
             ~/.ollama
             ./models-cache
-          key: ollama-qwen25-7b-v1
+          key: ollama-qwen25-7b-v3
 
       - name: setup
         run: |
           curl -fsSL https://ollama.com/install.sh | sh
-          curl -L --output cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          curl -L --fail --retry 3 --retry-delay 2 --output cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x cloudflared
 
       - name: serve
         run: |
           sudo systemctl stop ollama 2>/dev/null || true
-          sudo pkill -f ollama || true
+          sudo pkill -x ollama || true
           sleep 2
 
           mkdir -p ./models-cache
 
-          echo "OLLAMA_HOST=0.0.0.0:11434" >> $GITHUB_ENV
-          echo "OLLAMA_ORIGINS=*" >> $GITHUB_ENV
-          echo "OLLAMA_MODELS=$HOME/.ollama/models" >> $GITHUB_ENV
-          echo "OLLAMA_NUM_PARALLEL=1" >> $GITHUB_ENV
-          echo "OLLAMA_MAX_LOADED_MODELS=1" >> $GITHUB_ENV
-          echo "OLLAMA_NUM_THREADS=4" >> $GITHUB_ENV
-          echo "OLLAMA_KEEP_ALIVE=-1" >> $GITHUB_ENV
+          echo "OLLAMA_HOST=0.0.0.0:11434" >> "$GITHUB_ENV"
+          echo "OLLAMA_ORIGINS=*" >> "$GITHUB_ENV"
+          echo "OLLAMA_MODELS=$HOME/.ollama/models" >> "$GITHUB_ENV"
+          echo "OLLAMA_NUM_PARALLEL=1" >> "$GITHUB_ENV"
+          echo "OLLAMA_MAX_LOADED_MODELS=1" >> "$GITHUB_ENV"
+          echo "OLLAMA_NUM_THREADS=4" >> "$GITHUB_ENV"
+          echo "OLLAMA_KEEP_ALIVE=-1" >> "$GITHUB_ENV"
 
           export OLLAMA_HOST="0.0.0.0:11434"
           export OLLAMA_ORIGINS="*"
@@ -50,35 +50,58 @@ jobs:
           export OLLAMA_NUM_THREADS=4
           export OLLAMA_KEEP_ALIVE=-1
 
-          nohup ollama serve > ollama.log 2>&1 &
+          setsid ollama serve > ollama.log 2>&1 < /dev/null &
 
-          for i in {1..15}; do
+          READY=0
+          for i in {1..20}; do
             if curl -sf http://127.0.0.1:11434/api/tags > /dev/null; then
+              READY=1
               break
             fi
             sleep 1
           done
 
-          if [ ! -f "./models-cache/$GGUF_FILE" ]; then
-            SRC_URL=$(echo "$GGUF_B64" | base64 -d)
-            curl -sL --fail -o "./models-cache/$GGUF_FILE" "$SRC_URL"
+          if [ "$READY" -ne 1 ]; then
+            echo "Ollama failed to start"
+            cat ollama.log
+            exit 1
           fi
 
-          cat <<EOF > Modelfile
-          FROM ./models-cache/$GGUF_FILE
-          PARAMETER num_ctx 4096
-          EOF
+          TARGET_GGUF="./models-cache/$GGUF_FILE"
+          if [ -f "$TARGET_GGUF" ]; then
+            FILE_SIZE=$(stat -c%s "$TARGET_GGUF" 2>/dev/null || echo 0)
+            MAGIC_HDR=$(head -c 4 "$TARGET_GGUF" 2>/dev/null || true)
+            if [ "$FILE_SIZE" -lt 100000000 ] || [ "$MAGIC_HDR" != "GGUF" ]; then
+              rm -f "$TARGET_GGUF"
+            fi
+          fi
 
+          if [ ! -f "$TARGET_GGUF" ]; then
+            SRC_URL=$(printf "%s" "$GGUF_B64" | base64 -d)
+            HTTP_CODE=$(curl -sL -w "%{http_code}" --retry 5 --retry-delay 3 -o "$TARGET_GGUF" "$SRC_URL")
+            MAGIC_HDR=$(head -c 4 "$TARGET_GGUF" 2>/dev/null || true)
+            if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ] || [ "$MAGIC_HDR" != "GGUF" ]; then
+              echo "Download invalid (HTTP: $HTTP_CODE, Header: $MAGIC_HDR)"
+              rm -f "$TARGET_GGUF"
+              exit 22
+            fi
+          fi
+
+          printf 'FROM %s\nPARAMETER num_ctx 4096\n' "$TARGET_GGUF" > Modelfile
           ollama create "$MODEL_NAME" -f Modelfile
+          rm -f Modelfile
 
-          curl -s http://127.0.0.1:11434/api/generate -d "{
-            \"model\": \"$MODEL_NAME\",
-            \"keep_alive\": -1
-          }" > /dev/null
+          ollama list | grep -q "$MODEL_NAME"
+
+          PAYLOAD=$(python3 -c 'import json, os; print(json.dumps({"model": os.environ["MODEL_NAME"], "keep_alive": -1, "stream": False}))')
+          curl -sf -X POST http://127.0.0.1:11434/api/generate \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" > /dev/null
 
       - name: tunnel
         run: |
-          nohup ./cloudflared tunnel --url http://127.0.0.1:11434 --http-host-header "localhost:11434" > cf.log 2>&1 &
+          curl -sf http://127.0.0.1:11434/api/tags > /dev/null
+          setsid ./cloudflared tunnel --url http://127.0.0.1:11434 --http-host-header "localhost:11434" > cf.log 2>&1 < /dev/null &
 
           TUNNEL_URL=""
           for i in {1..25}; do
@@ -96,6 +119,7 @@ jobs:
             echo "Tunnel (b64): $ENCODED_URL"
             echo "Model: $MODEL_NAME"
           else
+            cat cf.log
             rm -f cf.log
             exit 1
           fi
