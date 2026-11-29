@@ -65,9 +65,9 @@ jobs:
           fi
 
           cat <<EOF > Modelfile
-FROM ./models-cache/$GGUF_FILE
-PARAMETER num_ctx 4096
-EOF
+          FROM ./models-cache/$GGUF_FILE
+          PARAMETER num_ctx 4096
+          EOF
 
           ollama create "$MODEL_NAME" -f Modelfile
 
@@ -102,7 +102,7 @@ EOF
 
       - name: keep
         run: |
-          END_TIME=$(( $(date +%s) + 21300 ))
+          END_TIME=$(( $(date +%s) + 14400 ))
           while [ $(date +%s) -lt $END_TIME ]; do
             sleep 120
           done
