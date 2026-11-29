@@ -4,9 +4,7 @@ on:
   workflow_dispatch:
 
 env:
-  MODEL_NAME: "qwen2.5-7b-uncensored"
-  GGUF_B64: "aHR0cHM6Ly9odWdnaW5nZmFjZS5jby9iYXJ0b3dza2kvUXdlbjIuNS03Qi1JbnN0cnVjdC11bmNlbnNvcmVkLUdHVUYvcmVzb2x2ZS9tYWluL1F3ZW4yLjUtN0ItSW5zdHJ1Y3QtdW5jZW5zb3JlZC1RNF9LX00uZ2d1Zg=="
-  GGUF_FILE: "qwen2.5-7b-uncensored-Q4_K_M.gguf"
+  MODEL_NAME: "dolphin-mistral:7b"
 
 jobs:
   run:
@@ -18,7 +16,7 @@ jobs:
           path: |
             ~/.ollama
             ./models-cache
-          key: ollama-qwen25-7b-v3
+          key: ollama-dolphin-mistral-7b-v1
 
       - name: setup
         run: |
@@ -67,36 +65,16 @@ jobs:
             exit 1
           fi
 
-          TARGET_GGUF="./models-cache/$GGUF_FILE"
-          if [ -f "$TARGET_GGUF" ]; then
-            FILE_SIZE=$(stat -c%s "$TARGET_GGUF" 2>/dev/null || echo 0)
-            MAGIC_HDR=$(head -c 4 "$TARGET_GGUF" 2>/dev/null || true)
-            if [ "$FILE_SIZE" -lt 100000000 ] || [ "$MAGIC_HDR" != "GGUF" ]; then
-              rm -f "$TARGET_GGUF"
-            fi
-          fi
-
-          if [ ! -f "$TARGET_GGUF" ]; then
-            SRC_URL=$(printf "%s" "$GGUF_B64" | base64 -d)
-            HTTP_CODE=$(curl -sL -w "%{http_code}" --retry 5 --retry-delay 3 -o "$TARGET_GGUF" "$SRC_URL")
-            MAGIC_HDR=$(head -c 4 "$TARGET_GGUF" 2>/dev/null || true)
-            if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ] || [ "$MAGIC_HDR" != "GGUF" ]; then
-              echo "Download invalid (HTTP: $HTTP_CODE, Header: $MAGIC_HDR)"
-              rm -f "$TARGET_GGUF"
-              exit 22
-            fi
-          fi
-
-          printf 'FROM %s\nPARAMETER num_ctx 4096\n' "$TARGET_GGUF" > Modelfile
-          ollama create "$MODEL_NAME" -f Modelfile
-          rm -f Modelfile
-
+          ollama pull "$MODEL_NAME"
           ollama list | grep -q "$MODEL_NAME"
 
           PAYLOAD=$(python3 -c 'import json, os; print(json.dumps({"model": os.environ["MODEL_NAME"], "keep_alive": -1, "stream": False}))')
-          curl -sf -X POST http://127.0.0.1:11434/api/generate \
+          if ! curl -sf -X POST http://127.0.0.1:11434/api/generate \
             -H "Content-Type: application/json" \
-            -d "$PAYLOAD" > /dev/null
+            -d "$PAYLOAD" > /dev/null; then
+            cat ollama.log
+            exit 1
+          fi
 
       - name: tunnel
         run: |
