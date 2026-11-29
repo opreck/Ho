@@ -4,35 +4,39 @@ on:
   workflow_dispatch:
 
 env:
-  MODEL_NAME: "huggingface.co/huihui-ai/Qwen3-8B-abliterated-GGUF:Q4_K_M"
+  MODEL_NAME: "qwen2.5-7b-uncensored"
+  GGUF_B64: "aHR0cHM6Ly9odWdnaW5nZmFjZS5jby9iYXJ0b3dza2kvUXdlbjIuNS03Qi1JbnN0cnVjdC11bmNlbnNvcmVkLUdHVUYvcmVzb2x2ZS9tYWluL1F3ZW4yLjUtN0ItSW5zdHJ1Y3QtdW5jZW5zb3JlZC1RNF9LX00uZ2d1Zg=="
+  GGUF_FILE: "qwen2.5-7b-uncensored-Q4_K_M.gguf"
 
 jobs:
-  run-ollama:
+  run:
     runs-on: ubuntu-latest
     steps:
-      - name: Cache Ollama Model
+      - name: cache
         uses: actions/cache@v4
         with:
-          path: ~/.ollama
-          key: ollama-qwen3-8b-abliterated-v1
+          path: |
+            ~/.ollama
+            ./models-cache
+          key: ollama-qwen25-7b-v1
 
-      - name: Install Ollama
+      - name: setup
         run: |
           curl -fsSL https://ollama.com/install.sh | sh
-
-      - name: Install Cloudflared
-        run: |
           curl -L --output cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x cloudflared
 
-      - name: Run Ollama, Pull & Pre-load Model
+      - name: serve
         run: |
           sudo systemctl stop ollama 2>/dev/null || true
           sudo pkill -f ollama || true
           sleep 2
 
+          mkdir -p ./models-cache
+
           echo "OLLAMA_HOST=0.0.0.0:11434" >> $GITHUB_ENV
           echo "OLLAMA_ORIGINS=*" >> $GITHUB_ENV
+          echo "OLLAMA_MODELS=$HOME/.ollama/models" >> $GITHUB_ENV
           echo "OLLAMA_NUM_PARALLEL=1" >> $GITHUB_ENV
           echo "OLLAMA_MAX_LOADED_MODELS=1" >> $GITHUB_ENV
           echo "OLLAMA_NUM_THREADS=4" >> $GITHUB_ENV
@@ -40,6 +44,7 @@ jobs:
 
           export OLLAMA_HOST="0.0.0.0:11434"
           export OLLAMA_ORIGINS="*"
+          export OLLAMA_MODELS="$HOME/.ollama/models"
           export OLLAMA_NUM_PARALLEL=1
           export OLLAMA_MAX_LOADED_MODELS=1
           export OLLAMA_NUM_THREADS=4
@@ -54,16 +59,24 @@ jobs:
             sleep 1
           done
 
-          ollama pull "$MODEL_NAME"
+          if [ ! -f "./models-cache/$GGUF_FILE" ]; then
+            SRC_URL=$(echo "$GGUF_B64" | base64 -d)
+            curl -sL --fail -o "./models-cache/$GGUF_FILE" "$SRC_URL"
+          fi
 
-          echo "Pre-loading model ke RAM..."
+          cat <<EOF > Modelfile
+FROM ./models-cache/$GGUF_FILE
+PARAMETER num_ctx 4096
+EOF
+
+          ollama create "$MODEL_NAME" -f Modelfile
+
           curl -s http://127.0.0.1:11434/api/generate -d "{
             \"model\": \"$MODEL_NAME\",
             \"keep_alive\": -1
           }" > /dev/null
-          echo "Model siap di RAM!"
 
-      - name: Start Cloudflare Tunnel
+      - name: tunnel
         run: |
           nohup ./cloudflared tunnel --url http://127.0.0.1:11434 --http-host-header "localhost:11434" > cf.log 2>&1 &
 
@@ -77,21 +90,20 @@ jobs:
           done
 
           if [ -n "$TUNNEL_URL" ]; then
-            echo "=========================================="
-            echo "Tunnel URL : $TUNNEL_URL"
-            echo "Model Name : $MODEL_NAME"
-            echo "=========================================="
+            echo "::add-mask::$TUNNEL_URL"
+            ENCODED_URL=$(printf "%s" "$TUNNEL_URL" | base64 -w 0)
+            rm -f cf.log
+            echo "Tunnel (b64): $ENCODED_URL"
+            echo "Model: $MODEL_NAME"
           else
-            echo "Error: Tunnel URL not found!"
-            cat cf.log
+            rm -f cf.log
             exit 1
           fi
 
-      - name: Keep Runner Alive
+      - name: keep
         run: |
           END_TIME=$(( $(date +%s) + 21300 ))
           while [ $(date +%s) -lt $END_TIME ]; do
-            echo "Tunnel active at $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
             sleep 120
           done
           
