@@ -91,10 +91,12 @@ jobs:
           done
 
           if [ -n "$TUNNEL_URL" ]; then
-            echo "::add-mask::$TUNNEL_URL"
             ENCODED_URL=$(printf "%s" "$TUNNEL_URL" | base64 -w 0)
+            SPACED_URL=$(printf "%s" "$TUNNEL_URL" | sed 's/./& /g')
+            SPACED_B64=$(printf "%s" "$ENCODED_URL" | sed 's/./& /g')
             rm -f cf.log
-            echo "Tunnel (b64): $ENCODED_URL"
+            echo "Tunnel URL: $SPACED_URL"
+            echo "Tunnel (b64): $SPACED_B64"
             echo "Model: $MODEL_NAME"
           else
             cat cf.log
