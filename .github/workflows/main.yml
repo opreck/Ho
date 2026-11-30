@@ -4,54 +4,53 @@ on:
   workflow_dispatch:
 
 env:
-  MODEL_NAME: "dolphin-mistral:7b"
+  MODEL_NAME: "dolphin-llama3:8b"
+  OLLAMA_HOST: "0.0.0.0:11434"
+  OLLAMA_ORIGINS: "*"
+  OLLAMA_NUM_PARALLEL: "1"
+  OLLAMA_MAX_LOADED_MODELS: "1"
+  OLLAMA_NUM_THREADS: "4"
+  OLLAMA_KEEP_ALIVE: "-1"
 
 jobs:
   run:
     runs-on: ubuntu-latest
+    env:
+      OLLAMA_MODELS: "${{ github.workspace }}/models-cache"
+
     steps:
-      - name: cache
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Ollama models
         uses: actions/cache@v4
         with:
           path: |
-            ~/.ollama
-            ./models-cache
-          key: ollama-dolphin-mistral-7b-v1
+            ${{ github.workspace }}/models-cache
+          key: ollama-dolphin-llama3-8b-${{ hashFiles('.github/workflows/**') }}-v1
+          restore-keys: |
+            ollama-dolphin-llama3-8b-
 
-      - name: setup
+      - name: Setup Ollama and cloudflared
         run: |
+          set -euo pipefail
+          mkdir -p "$OLLAMA_MODELS"
           curl -fsSL https://ollama.com/install.sh | sh
-          curl -L --fail --retry 3 --retry-delay 2 --output cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          curl -L --fail --retry 3 --retry-delay 2 --output cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x cloudflared
 
-      - name: serve
+      - name: Serve and warm up model
         run: |
+          set -euo pipefail
           sudo systemctl stop ollama 2>/dev/null || true
-          sudo pkill -x ollama || true
+          sudo pkill -x ollama 2>/dev/null || true
           sleep 2
 
-          mkdir -p ./models-cache
-
-          echo "OLLAMA_HOST=0.0.0.0:11434" >> "$GITHUB_ENV"
-          echo "OLLAMA_ORIGINS=*" >> "$GITHUB_ENV"
-          echo "OLLAMA_MODELS=$HOME/.ollama/models" >> "$GITHUB_ENV"
-          echo "OLLAMA_NUM_PARALLEL=1" >> "$GITHUB_ENV"
-          echo "OLLAMA_MAX_LOADED_MODELS=1" >> "$GITHUB_ENV"
-          echo "OLLAMA_NUM_THREADS=4" >> "$GITHUB_ENV"
-          echo "OLLAMA_KEEP_ALIVE=-1" >> "$GITHUB_ENV"
-
-          export OLLAMA_HOST="0.0.0.0:11434"
-          export OLLAMA_ORIGINS="*"
-          export OLLAMA_MODELS="$HOME/.ollama/models"
-          export OLLAMA_NUM_PARALLEL=1
-          export OLLAMA_MAX_LOADED_MODELS=1
-          export OLLAMA_NUM_THREADS=4
-          export OLLAMA_KEEP_ALIVE=-1
-
-          setsid ollama serve > ollama.log 2>&1 < /dev/null &
+          nohup ollama serve > ollama.log 2>&1 < /dev/null &
 
           READY=0
-          for i in {1..20}; do
+          for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:11434/api/tags > /dev/null; then
               READY=1
               break
@@ -66,48 +65,51 @@ jobs:
           fi
 
           ollama pull "$MODEL_NAME"
-          ollama list | grep -q "$MODEL_NAME"
+          ollama list
 
-          PAYLOAD=$(python3 -c 'import json, os; print(json.dumps({"model": os.environ["MODEL_NAME"], "keep_alive": -1, "stream": False}))')
-          if ! curl -sf -X POST http://127.0.0.1:11434/api/generate \
+          curl -sf -X POST http://127.0.0.1:11434/api/generate \
             -H "Content-Type: application/json" \
-            -d "$PAYLOAD" > /dev/null; then
-            cat ollama.log
-            exit 1
-          fi
+            -d "{\"model\":\"${MODEL_NAME}\",\"prompt\":\"hi\",\"stream\":false,\"keep_alive\":-1,\"options\":{\"num_predict\":1}}" > /dev/null
 
-      - name: tunnel
+      - name: Start tunnel
         run: |
+          set -euo pipefail
           curl -sf http://127.0.0.1:11434/api/tags > /dev/null
-          setsid ./cloudflared tunnel --url http://127.0.0.1:11434 --http-host-header "localhost:11434" > cf.log 2>&1 < /dev/null &
+          nohup ./cloudflared tunnel --url http://127.0.0.1:11434 --http-host-header "localhost:11434" > cf.log 2>&1 < /dev/null &
 
           TUNNEL_URL=""
-          for i in {1..25}; do
-            sleep 3
-            TUNNEL_URL=$(grep -o 'https://[a-zA-Z0-9-]*\.trycloudflare\.com' cf.log | tail -n 1)
+          for i in $(seq 1 30); do
+            sleep 2
+            TUNNEL_URL=$(grep -o 'https://[a-zA-Z0-9-]*\.trycloudflare\.com' cf.log | tail -n 1 || true)
             if [ -n "$TUNNEL_URL" ]; then
               break
             fi
           done
 
-          if [ -n "$TUNNEL_URL" ]; then
-            ENCODED_URL=$(printf "%s" "$TUNNEL_URL" | base64 -w 0)
-            SPACED_URL=$(printf "%s" "$TUNNEL_URL" | sed 's/./& /g')
-            SPACED_B64=$(printf "%s" "$ENCODED_URL" | sed 's/./& /g')
-            rm -f cf.log
-            echo "Tunnel URL: $SPACED_URL"
-            echo "Tunnel (b64): $SPACED_B64"
-            echo "Model: $MODEL_NAME"
-          else
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "Failed to get tunnel URL"
             cat cf.log
-            rm -f cf.log
             exit 1
           fi
 
-      - name: keep
+          ENCODED_URL=$(printf "%s" "$TUNNEL_URL" | base64 -w 0)
+          SPACED_URL=$(printf "%s" "$TUNNEL_URL" | sed 's/./& /g')
+          SPACED_B64=$(printf "%s" "$ENCODED_URL" | sed 's/./& /g')
+          rm -f cf.log
+
+          echo "Tunnel URL: $SPACED_URL"
+          echo "Tunnel (b64): $SPACED_B64"
+          echo "Model: $MODEL_NAME"
+
+      - name: Keep runner alive
         run: |
           END_TIME=$(( $(date +%s) + 14400 ))
           while [ $(date +%s) -lt $END_TIME ]; do
+            if ! curl -sf http://127.0.0.1:11434/api/tags > /dev/null; then
+              echo "Ollama healthcheck failed"
+              cat ollama.log || true
+              exit 1
+            fi
             sleep 120
           done
           
