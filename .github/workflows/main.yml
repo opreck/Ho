@@ -75,20 +75,38 @@ jobs:
         run: |
           set -euo pipefail
           curl -sf http://127.0.0.1:11434/api/tags > /dev/null
-          nohup ./cloudflared tunnel --url http://127.0.0.1:11434 --http-host-header "localhost:11434" > cf.log 2>&1 < /dev/null &
 
           TUNNEL_URL=""
-          for i in $(seq 1 30); do
-            sleep 2
-            TUNNEL_URL=$(grep -o 'https://[a-zA-Z0-9-]*\.trycloudflare\.com' cf.log | tail -n 1 || true)
+          for attempt in 1 2 3 4; do
+            pkill -f "cloudflared tunnel" 2>/dev/null || true
+            rm -f cf.log
+            touch cf.log
+
+            nohup ./cloudflared tunnel --url http://127.0.0.1:11434 --http-host-header "localhost:11434" > cf.log 2>&1 < /dev/null &
+
+            for i in $(seq 1 20); do
+              sleep 2
+              TUNNEL_URL=$(grep -o 'https://[a-zA-Z0-9-]*\.trycloudflare\.com' cf.log | tail -n 1 || true)
+              if [ -n "$TUNNEL_URL" ]; then
+                break
+              fi
+              if grep -q "status 429" cf.log 2>/dev/null; then
+                break
+              fi
+            done
+
             if [ -n "$TUNNEL_URL" ]; then
               break
             fi
+
+            echo "Quick tunnel attempt $attempt failed or hit 429, waiting before retry..."
+            sleep $((attempt * 15))
           done
 
           if [ -z "$TUNNEL_URL" ]; then
-            echo "Failed to get tunnel URL"
-            cat cf.log
+            echo "Failed to get quick tunnel URL after retries"
+            cat cf.log || true
+            rm -f cf.log
             exit 1
           fi
 
